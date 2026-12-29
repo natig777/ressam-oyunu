@@ -25,7 +25,8 @@ func check() -> void:
 	http.queue_free()
 	var data = JSON.parse_string(r[3].get_string_from_utf8()) if r[1] == 200 else null
 	if not data is Dictionary:
-		status.emit("Güncəlləmə yoxlanmadı (internet yoxdur?).")
+		status.emit("Güncəlləmə yoxlanmadı (kod %d)." % r[1])
+		get_tree().create_timer(120).timeout.connect(check)
 		return
 	var v := str(data.get("tag_name", "")).trim_prefix("v")
 	for a in data.get("assets", []):
