@@ -2,6 +2,7 @@ extends CanvasLayer
 
 const Paper := preload("res://scripts/paper.gd")
 const Version := preload("res://scripts/version.gd")
+const Powers := preload("res://scripts/powers.gd")
 const INK := Color("#2b2320")
 const SOFT := Color("#7b6a5c")
 const CREAM := Color("#f6eedd")
@@ -17,6 +18,22 @@ var gallery: Control
 var chat_box: Control
 var guess_ui: Control
 var zoom: Control
+var idea_ui: Control
+var idea_card: VBoxContainer
+var idea_clock: Label
+var idea_edit: LineEdit
+var idea_pick := -1
+var confirm: Control
+var power_box: PanelContainer
+var power_name: Label
+var power_text: Label
+var power_btn: Button
+var photo: Control
+var photo_until := 0
+var blind: Control
+var blind_text: Label
+var fog: ColorRect
+var setting_rows := []
 
 var name_edit: LineEdit
 var ip_edit: LineEdit
@@ -34,6 +51,7 @@ var clock: Label
 var desk: Control
 var sheet: Control
 var hint: Label
+var _up_hint := ""
 var done_btn: Button
 var target_box: PanelContainer
 var target_btn: Button
@@ -43,6 +61,7 @@ var g_sub: Label
 var g_clock: Label
 var g_grid: GridContainer
 var g_next: Button
+var g_settings: Control
 var my_vote := 0
 var chat_log: RichTextLabel
 var guess_list: VBoxContainer
@@ -66,6 +85,8 @@ func _ready() -> void:
 	_build_gallery()
 	_build_chat()
 	_build_guess()
+	_build_ideas()
+	_build_confirm()
 	zoom = _dim()
 	zoom.get_meta("holder").gui_input.connect(func(e): if e is InputEventMouseButton and e.pressed: zoom.get_meta("holder").hide())
 	zoom.get_meta("holder").hide()
@@ -78,8 +99,9 @@ func _ready() -> void:
 
 	game.state_changed.connect(refresh)
 	game.round_started.connect(_on_round)
-	game.peek_received.connect(func(_t, _s): refresh_draw())
+	game.peek_received.connect(_on_peek)
 	game.notice.connect(toast)
+	game.ideas_changed.connect(_refresh_ideas)
 	game.chat.connect(_on_chat)
 	game.left.connect(func(why): menu_msg.text = why)
 	game.guess_options.connect(_on_guess_options)
@@ -321,9 +343,35 @@ func _build_lobby() -> void:
 	v.add_child(lobby_list)
 	lobby_hint = _wrap(_label("", 15, SOFT))
 	v.add_child(lobby_hint)
+	v.add_child(_settings_row())
 	start_btn = _button("Turu başlat", func(): game.start_round(), RED)
 	v.add_child(start_btn)
 	v.add_child(_button("Masadan qalx", func(): game.leave()))
+
+
+# Hostun hər turdan əvvəl dəyişə bildiyi ayarlar.
+func _settings_row() -> HFlowContainer:
+	var row := HFlowContainer.new()
+	var time := OptionButton.new()
+	for sec in game.DRAW_TIMES:
+		time.add_item("Vaxt: %s dəq" % str(sec / 60.0).trim_suffix(".0").replace(".", ","))
+	var from := OptionButton.new()
+	from.add_item("Söz: oyundan təsadüfi")
+	from.add_item("Söz: oyunçuların fikri")
+	var send := func(_i): game.set_settings(game.DRAW_TIMES[time.selected], from.selected == 1)
+	time.item_selected.connect(send)
+	from.item_selected.connect(send)
+	row.add_child(time)
+	row.add_child(from)
+	setting_rows.append([row, time, from])
+	return row
+
+
+func _refresh_settings() -> void:
+	for r in setting_rows:
+		r[0].visible = game.is_host()
+		r[1].select(game.DRAW_TIMES.find(game.settings.draw_sec))
+		r[2].select(int(game.settings.ideas))
 
 
 func _refresh_lobby() -> void:
@@ -344,6 +392,8 @@ func _refresh_lobby() -> void:
 	else:
 		lobby_ips.text = "Host turu başladana qədər gözlə."
 	lobby_hint.text = "%d/%d nəfər. Başlamaq üçün ən azı %d nəfər lazımdır." % [n, game.MAX_PLAYERS, game.MIN_PLAYERS]
+	if not game.is_host():
+		lobby_hint.text += "\nÇəkmə vaxtı %d saniyə. Söz: %s." % [game.settings.draw_sec, "oyunçuların fikri" if game.settings.ideas else "oyundan təsadüfi"]
 
 
 # ---------- Rəsm ----------
@@ -370,10 +420,15 @@ func _build_draw() -> void:
 	tv.add_child(role)
 	clock = _label("", 30, RED)
 	h.add_child(clock)
-	done_btn = _button("Bitirdim", _toggle_done)
+	done_btn = _button("Şəkli bitirdim", func(): sheet.stop(); confirm.get_meta("holder").show())
 	done_btn.focus_mode = Control.FOCUS_NONE
 	h.add_child(done_btn)
 
+	fog = ColorRect.new()
+	fog.set_anchors_preset(Control.PRESET_FULL_RECT)
+	fog.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	draw_ui.add_child(fog)
+	draw_ui.move_child(fog, 0)
 	desk = _screen()
 	desk.reparent(draw_ui)
 	var row := HBoxContainer.new()
@@ -455,6 +510,127 @@ func _build_draw() -> void:
 	target_btn.focus_mode = Control.FOCUS_NONE
 	target_box.add_child(target_btn)
 	draw_ui.add_child(target_box)
+	_build_power()
+	_build_blind()
+
+
+func _build_power() -> void:
+	power_box = PanelContainer.new()
+	power_box.position = Vector2(20, 104)
+	power_box.custom_minimum_size.x = 268
+	draw_ui.add_child(power_box)
+	var v := VBoxContainer.new()
+	power_box.add_child(v)
+	power_name = _wrap(_label("", 20))
+	power_text = _wrap(_label("", 16))
+	power_btn = _button("Gücü işlət (Q)", func(): game.use_power.rpc_id(1), RED)
+	power_btn.focus_mode = Control.FOCUS_NONE
+	photo = Paper.new()
+	photo.custom_minimum_size = Vector2(232, 174)
+	photo.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	photo.clip_contents = true
+	for c in [power_name, power_text, power_btn, photo]:
+		v.add_child(c)
+
+
+# Göz bağı: bitirəndən sonra ekranı yuxarıdan aşağı örtür.
+func _build_blind() -> void:
+	blind = _screen()
+	blind.reparent(draw_ui)
+	blind.mouse_filter = Control.MOUSE_FILTER_STOP
+	for i in 9:
+		var fold := ColorRect.new()
+		fold.color = Color("#4a0d12").darkened(0.25 * (i % 2))
+		fold.anchor_right = 1.0
+		fold.anchor_top = i / 9.0
+		fold.anchor_bottom = (i + 1) / 9.0
+		fold.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		blind.add_child(fold)
+	blind_text = _label("", 28, CREAM)
+	blind_text.set_anchors_preset(Control.PRESET_FULL_RECT)
+	blind_text.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	blind_text.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	blind.add_child(blind_text)
+	blind.hide()
+
+
+func _build_confirm() -> void:
+	confirm = _dim()
+	var v := _card(confirm, 480)
+	v.add_child(_label("Şəkli bitirdin?", 30, RED))
+	v.add_child(_wrap(_label("Təsdiqləsən, daha çəkə bilməyəcəksən. Gözün bağlanacaq, kağızı qucağına alacaqsan.", 18, SOFT)))
+	var h := HBoxContainer.new()
+	h.add_child(_button("Bəli, bitirdim", func(): confirm.get_meta("holder").hide(); game.finish_drawing.rpc_id(1), RED))
+	h.add_child(_button("Yox, çəkirəm", func(): confirm.get_meta("holder").hide()))
+	v.add_child(h)
+	confirm.get_meta("holder").hide()
+
+
+func is_confirming() -> bool:
+	return confirm.get_meta("holder").visible
+
+
+func _on_peek(target_id: int, strokes: Array, _ms: int, keep: bool) -> void:
+	if keep:
+		photo.strokes = strokes.duplicate(true)
+		photo_until = Time.get_ticks_msec() + 15000
+	refresh_draw()
+
+
+# ---------- Fikir yazmaq və seçmək ----------
+
+func _build_ideas() -> void:
+	var c := _dim()
+	idea_ui = c.get_meta("holder")
+	var v := _card(c, 620)
+	idea_clock = _label("", 30, RED)
+	idea_clock.horizontal_alignment = HORIZONTAL_ALIGNMENT_RIGHT
+	v.add_child(idea_clock)
+	idea_card = VBoxContainer.new()
+	v.add_child(idea_card)
+	idea_ui.hide()
+
+
+func _refresh_ideas() -> void:
+	var typed := idea_edit.text if is_instance_valid(idea_edit) else ""
+	var had_focus := is_instance_valid(idea_edit) and idea_edit.has_focus()
+	for c in idea_card.get_children():
+		idea_card.remove_child(c)
+		c.queue_free()
+	idea_edit = null
+	if game.am_faker:
+		idea_card.add_child(_label("Sən saxtakarsan", 30, RED))
+		idea_card.add_child(_wrap(_label("Rəssamlar nə çəkəcəklərini seçir. Sən fikirləri görmürsən və səs vermirsən. Üzünü pozma!", 18, SOFT)))
+	elif game.ideas:
+		idea_card.add_child(_label("Hansını çəkək?", 30, RED))
+		idea_card.add_child(_wrap(_label("Ən çox bəyənilən fikir çəkiləcək. Öz fikrinə səs vermək olmur.", 18, SOFT)))
+		for i in game.ideas.size():
+			var b := _button(game.ideas[i], func(): idea_pick = i; game.vote_idea.rpc_id(1, i); _refresh_ideas(), TEAL if idea_pick == i else Color.TRANSPARENT)
+			b.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+			b.disabled = i == game.my_idea
+			idea_card.add_child(b)
+	else:
+		idea_card.add_child(_label("Nə çəkək?", 30, RED))
+		idea_card.add_child(_wrap(_label("Ən azı 3 sözdən ibarət cümlə yaz. Məsələn: nənə samovardan çay süzür.", 18, SOFT)))
+		var h := HBoxContainer.new()
+		idea_edit = LineEdit.new()
+		idea_edit.max_length = 80
+		idea_edit.text = typed
+		idea_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		h.add_child(idea_edit)
+		var info := _label("%d/%d fikir yazılıb" % [game.ideas_in, game.players.size() - 1], 16, SOFT)
+		var send := func():
+			var ok: bool = game.clean_idea(idea_edit.text) != ""
+			info.text = "Göndərildi. Vaxt bitənə qədər dəyişə bilərsən." if ok else "Ən azı 3 söz yaz."
+			if ok:
+				game.send_idea.rpc_id(1, idea_edit.text)
+		idea_edit.text_submitted.connect(func(_t): send.call())
+		h.add_child(_button("Göndər", send, TEAL))
+		idea_card.add_child(h)
+		idea_card.add_child(info)
+		if had_focus or typed == "":
+			idea_edit.grab_focus()
+			idea_edit.caret_column = typed.length()
 
 
 func _swatch(group: ButtonGroup, on: Callable) -> Button:
@@ -471,6 +647,9 @@ func _on_round() -> void:
 	target = 0
 	my_vote = 0
 	guess_ui.get_meta("holder").hide()
+	confirm.get_meta("holder").hide()
+	photo_until = 0
+	blind.hide()
 	if game.am_faker:
 		word.text = "SƏN SAXTAKARSAN"
 		word.add_theme_color_override("font_color", RED)
@@ -491,14 +670,27 @@ func refresh_draw() -> void:
 		role.text = "Mövzu: %s. Sözü bilmirsən, bilirmiş kimi çək. Boylanma haqqı: %d" % [game.my_category, game.my_peeks]
 	else:
 		role.text = "Mövzu: %s. %s" % [game.my_category, "Boylananı görsən, tut!" if me.can_accuse else "İttiham haqqını işlətmisən."]
-	done_btn.text = "Davam et" if me.done else "Bitirdim"
+	power_box.visible = game.am_faker and game.my_power != ""
+	if power_box.visible:
+		var p: Dictionary = Powers.ALL[game.my_power]
+		var rank: Array = Powers.RARITY[p.r]
+		power_box.add_theme_stylebox_override("panel", _box(CREAM, 12, 12, Color(rank[2])))
+		power_name.text = "%s\n%s güc" % [p.n, rank[0]]
+		power_name.add_theme_color_override("font_color", Color(rank[2]))
+		power_text.text = game.clue if game.clue else p.d
+		power_btn.disabled = game.power_used
+		power_btn.text = "İşlədildi" if game.power_used else "Gücü işlət (Q)"
+	if me.done and not blind.visible:
+		confirm.get_meta("holder").hide()
+		blind.show()
+		blind.position.y = -root.size.y
+		create_tween().set_trans(Tween.TRANS_CUBIC).set_ease(Tween.EASE_OUT).tween_property(blind, "position:y", 0.0, 0.8)
 	if not main.looking_up:
 		target = 0
-		hint.text = "Space: başını qaldır, masaya bax"
 	elif game.am_faker:
-		hint.text = "Kimin kağızına baxmaq istəyirsən? Oyunçuya kliklə.   Space: kağıza qayıt"
+		_up_hint = "Kimin kağızına baxmaq istəyirsən? Oyunçuya kliklə.   Space: kağıza qayıt"
 	else:
-		hint.text = "Kimsə başqasının kağızına əyilir? Ona kliklə.   Space: kağıza qayıt"
+		_up_hint = "Kimsə başqasının kağızına əyilir? Ona kliklə.   Space: kağıza qayıt"
 
 
 func select_target(id: int) -> void:
@@ -511,10 +703,6 @@ func _act_on_target() -> void:
 	else:
 		game.request_accuse.rpc_id(1, target)
 	target = 0
-
-
-func _toggle_done() -> void:
-	game.set_done.rpc_id(1, not game.players[game.my_id()].done)
 
 
 # ---------- Qalereya: səsvermə və nəticə ----------
@@ -547,6 +735,8 @@ func _build_gallery() -> void:
 	g_grid.add_theme_constant_override("h_separation", 12)
 	g_grid.add_theme_constant_override("v_separation", 12)
 	v.add_child(g_grid)
+	g_settings = _settings_row()
+	v.add_child(g_settings)
 	g_next = _button("Növbəti tur", func(): game.start_round(), RED)
 	v.add_child(g_next)
 
@@ -556,6 +746,7 @@ func _refresh_gallery() -> void:
 	var over: bool = game.phase == game.Phase.RESULT
 	g_clock.visible = not over
 	g_next.visible = over and game.is_host()
+	g_settings.visible = g_next.visible
 	g_next.disabled = game.players.size() < game.MIN_PLAYERS
 	if voting:
 		g_title.text = "Saxtakar kimdir?"
@@ -573,7 +764,7 @@ func _refresh_gallery() -> void:
 			fled = "Saxtakar masadan qaçdı.",
 			few = "Oyunçu azaldı, tur dayandı.",
 		}[r.reason]
-		g_sub.text = "Saxtakar: %s.  Söz: %s" % [r.faker_name, r.prompt]
+		g_sub.text = "Saxtakar: %s.  Söz: %s" % [r.faker_name, r.prompt if r.prompt else "seçilməmişdi"]
 	for c in g_grid.get_children():
 		g_grid.remove_child(c)
 		c.queue_free()
@@ -687,6 +878,10 @@ func refresh() -> void:
 	lobby.visible = ph == P.LOBBY
 	draw_ui.visible = ph == P.DRAW
 	gallery.visible = ph in [P.VOTE, P.GUESS, P.RESULT]
+	idea_ui.visible = ph in [P.IDEA, P.IDEA_VOTE]
+	_refresh_settings()
+	if ph != P.DRAW:
+		confirm.get_meta("holder").hide()
 	chat_box.visible = ph in [P.LOBBY, P.VOTE, P.GUESS, P.RESULT]
 	if ph != P.GUESS:
 		guess_ui.get_meta("holder").hide()
@@ -700,6 +895,10 @@ func refresh() -> void:
 			_refresh_lobby()
 		P.DRAW:
 			refresh_draw()
+		P.IDEA:
+			idea_pick = -1
+		P.IDEA_VOTE:
+			pass
 		_:
 			_refresh_gallery()
 
@@ -715,14 +914,39 @@ func _process(_dt: float) -> void:
 	var time := "%d:%02d" % [left / 60, left % 60]
 	clock.text = time
 	g_clock.text = time
+	idea_clock.text = time
 	if game.phase != game.Phase.DRAW:
 		return
 	var peeking: bool = main.is_peeking()
 	desk.visible = not main.looking_up and not peeking
 	hint.visible = not peeking
+	fog.color = Color(0, 0, 0, 0.97) if game.hit("dark") else Color(0.75, 0.73, 0.7, 0.9)
+	fog.visible = game.hit("dark") or game.hit("smoke")
+	# İşıq sönəndə kağız da görünmür, tüstüdə yalnız masa.
+	desk.modulate = Color(0.03, 0.03, 0.03) if game.hit("dark") else Color.WHITE
+	photo.visible = Time.get_ticks_msec() < photo_until
+	power_box.reset_size()
+	var done: int = game.players.values().filter(func(p): return p.done).size()
+	blind_text.text = "Gözün bağlıdır, kağız qucağındadır.\nBitirən: %d/%d   Vaxt: %s" % [done, game.players.size(), time]
+	var frozen: bool = game.hit("freeze") or main.am_done()
+	if frozen and sheet.editable:
+		sheet.stop()
+	sheet.editable = not frozen
+	sheet.forced_pen = 2 if game.hit("thick") else -1
+	sheet.scramble = game.hit("colors")
+	if main.looking_up:
+		hint.text = _up_hint + "   %d s" % ceili(main.up_left() / 1000.0)
+	elif game.hit("smoke"):
+		hint.text = "Tüstü var, başını qaldıra bilmirsən"
+	elif main.up_wait() > 0:
+		hint.text = "Başını yenidən qaldırmağa %d s" % ceili(main.up_wait() / 1000.0)
+	else:
+		hint.text = "Space: başını qaldır, masaya bax"
 	if not game.players.has(target) or not main.looking_up or peeking:
 		target = 0
-	var allowed: bool = game.my_peeks > 0 if game.am_faker else game.players.get(game.my_id(), {}).get("can_accuse", false)
+	var allowed: bool = game.my_peeks > 0 if game.am_faker else game.players.get(game.my_id(), {}).get("can_accuse", false) and not game.hit("lock")
+	if game.am_faker and target and game.players[target].done:
+		allowed = false # kağızı qucağındadır
 	target_box.visible = target != 0 and allowed
 	if target_box.visible:
 		var who: String = game.players[target].name

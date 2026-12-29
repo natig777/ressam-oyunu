@@ -1,17 +1,29 @@
 extends Node3D
 
+# Bədənə görə: kağız dik durur, şəkilli üzü sinəyə baxır
+const HUG := Transform3D(Basis(Vector3.UP, Vector3.BACK, Vector3.RIGHT), Vector3(0, 0.42, -0.26))
 const REST := Vector3(0, 0.5, 1.98)
 
 var look := Vector2.ZERO # yaw, pitch
 var peek_at: Node3D = null
 var drawing := false
+var finished := false # gözü bağlı, kağız qucağında
+var _f := 0.0
 var _t := randf() * 10.0
 
 @onready var body: Node3D = $Body
 @onready var head: Node3D = $Body/Head
 @onready var hand: Node3D = $Body/HandR
 @onready var paper: MeshInstance3D = $Paper
+@onready var hand_l: Node3D = $Body/HandL
+@onready var arm_l: Node3D = $Body/ArmL
+@onready var arm_r: Node3D = $Body/ArmR
+@onready var blindfold: Node3D = $Body/Head/Blindfold
 @onready var _hand_rest: Vector3 = hand.position
+@onready var _hand_l_rest: Vector3 = hand_l.position
+@onready var _arm_l_rest: Transform3D = arm_l.transform
+@onready var _arm_r_rest: Transform3D = arm_r.transform
+@onready var _paper_rest: Transform3D = paper.transform
 
 
 func setup(player_name: String, color: Color) -> void:
@@ -55,4 +67,19 @@ func _process(dt: float) -> void:
 	body.quaternion = body.quaternion.slerp(turn, k)
 	head.quaternion = head.quaternion.slerp(head_turn, k)
 	var wiggle := Vector3(sin(_t * 9.0) * 0.05, absf(sin(_t * 5.0)) * 0.012, cos(_t * 6.3) * 0.03) if drawing and not peek_at else Vector3.ZERO
-	hand.position = hand.position.lerp(_hand_rest + wiggle, k)
+	_f = move_toward(_f, float(finished), dt * 1.4)
+	var f := smoothstep(0.0, 1.0, _f)
+	hand.position = hand.position.lerp((_hand_rest + wiggle).lerp(Vector3(0.05, 0.34, -0.37), f), k)
+	hand_l.position = _hand_l_rest.lerp(Vector3(-0.05, 0.46, -0.37), f)
+	arm_r.transform = _arm_r_rest.interpolate_with(_arm(Vector3(0.31, 0.52, -0.12), Vector3(0.05, 0.34, -0.37)), f)
+	arm_l.transform = _arm_l_rest.interpolate_with(_arm(Vector3(-0.31, 0.56, -0.12), Vector3(-0.05, 0.46, -0.37)), f)
+	$Body/HandR/Pencil.visible = _f < 0.5
+	paper.transform = _paper_rest.interpolate_with(body.transform * HUG, f)
+	blindfold.visible = _f > 0.0
+	blindfold.position.y = lerpf(0.4, 0.03, f)
+	blindfold.scale = Vector3.ONE * lerpf(1.5, 1.0, f)
+
+
+# Çiyindən ələ uzanan qol (kapsul Y oxu boyuncadır).
+func _arm(from: Vector3, to: Vector3) -> Transform3D:
+	return Transform3D(Basis(Quaternion(Vector3.UP, (to - from).normalized())), (from + to) / 2.0)

@@ -83,6 +83,24 @@ size = Vector3(0.52, 0.62, 0.05)
 [sub_resource type="PlaneMesh" id="paper"]
 size = Vector2(0.48, 0.36)
 
+[sub_resource type="StandardMaterial3D" id="fold"]
+albedo_color = Color(0.55, 0.07, 0.09, 1)
+roughness = 0.95
+
+[sub_resource type="CylinderMesh" id="fold_band"]
+material = SubResource("fold")
+top_radius = 0.25
+bottom_radius = 0.255
+height = 0.11
+
+[sub_resource type="BoxMesh" id="fold_tail"]
+material = SubResource("fold")
+size = Vector3(0.05, 0.2, 0.015)
+
+[sub_resource type="StandardMaterial3D" id="paper_back"]
+albedo_color = Color(0.93, 0.89, 0.8, 1)
+roughness = 1.0
+
 [node name="Seat" type="Node3D"]
 script = ExtResource("1")
 
@@ -155,8 +173,26 @@ mesh = SubResource("nose")
 transform = Transform3D(0.97, 0.24, 0, -0.24, 0.97, 0, 0, 0, 1, 0.03, 0.17, 0.02)
 mesh = SubResource("beret")
 
+[node name="Blindfold" type="MeshInstance3D" parent="Body/Head"]
+visible = false
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.03, 0)
+mesh = SubResource("fold_band")
+
+[node name="TailL" type="MeshInstance3D" parent="Body/Head/Blindfold"]
+transform = Transform3D(0.94, 0.34, 0, -0.34, 0.94, 0, 0, 0, 1, -0.05, -0.1, 0.262)
+mesh = SubResource("fold_tail")
+
+[node name="TailR" type="MeshInstance3D" parent="Body/Head/Blindfold"]
+transform = Transform3D(0.94, -0.34, 0, 0.34, 0.94, 0, 0, 0, 1, 0.05, -0.1, 0.262)
+mesh = SubResource("fold_tail")
+
 [node name="Paper" type="MeshInstance3D" parent="."]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.804, 1.17)
+mesh = SubResource("paper")
+
+[node name="Back" type="MeshInstance3D" parent="Paper"]
+transform = Transform3D(1, 0, 0, 0, -1, 0, 0, 0, -1, 0, -0.001, 0)
+material_override = SubResource("paper_back")
 mesh = SubResource("paper")
 
 [node name="View" type="SubViewport" parent="."]

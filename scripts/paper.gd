@@ -10,10 +10,14 @@ var strokes := []: set = set_strokes
 var editable := false
 var ink := 0
 var pen := 1
+var forced_pen := -1 # saxtakarın gücü
+var scramble := false # saxtakarın gücü
 
 var _drawing := false
 var _pending := PackedVector2Array()
 var _kind := "new"
+var _ink := 0
+var _pen := 1
 var _timer := 0.0
 var _last := Vector2.ZERO
 
@@ -55,9 +59,11 @@ func _add(at: Vector2, kind: String) -> void:
 	if kind == "new":
 		_flush()
 		_kind = "new"
+		_ink = randi() % Game.INKS.size() if scramble else ink
+		_pen = forced_pen if forced_pen >= 0 else pen
 	_last = (at / size).clamp(Vector2.ZERO, Vector2.ONE)
 	_pending.append(_last)
-	Game.apply_op(strokes, kind, ink, pen, PackedVector2Array([_last]))
+	Game.apply_op(strokes, kind, _ink, _pen, PackedVector2Array([_last]))
 	queue_redraw()
 
 
@@ -71,7 +77,7 @@ func _process(dt: float) -> void:
 func _flush() -> void:
 	if _pending.is_empty():
 		return
-	op.emit(_kind, ink, pen, _pending)
+	op.emit(_kind, _ink, _pen, _pending)
 	_pending = PackedVector2Array()
 	_kind = "ext"
 
@@ -82,6 +88,8 @@ func stop() -> void:
 
 
 func edit(kind: String) -> void:
+	if not editable:
+		return
 	stop()
 	Game.apply_op(strokes, kind, 0, 0, PackedVector2Array())
 	op.emit(kind, 0, 0, PackedVector2Array())

@@ -4,20 +4,27 @@ extends Node
 signal state_changed
 signal round_started
 signal drawings_revealed
-signal peek_received(target: int, strokes: Array)
+signal peek_received(target: int, strokes: Array, ms: int, keep: bool)
+signal peek_stopped
+signal papers_received(all: Dictionary, ms: int)
 signal notice(text: String)
 signal chat(from: String, text: String)
 signal left(reason: String)
 signal guess_options(options: Array)
+signal ideas_changed
 
 const Version := preload("res://scripts/version.gd")
+const Powers := preload("res://scripts/powers.gd")
 const PORT := 24545
 const MIN_PLAYERS := 3
 const MAX_PLAYERS := 10
 const PEEKS := 3
-const PEEK_MS := 3500
 const CATCH_MS := 5000 # boylanma bitəndən sonra tutmaq üçün qalan vaxt
-const DRAW_SEC := 120
+const DRAW_TIMES := [60, 90, 120, 180, 240, 300, 420, 600]
+const IDEA_SEC := 75
+const IDEA_VOTE_SEC := 30
+const IDEA_WORDS := 3
+const IDEA_CATEGORY := "Oyunçuların fikri"
 const VOTE_SEC := 90
 const GUESS_SEC := 25
 const MAX_POINTS := 6000
@@ -25,7 +32,7 @@ const COLORS := ["#d9482b", "#2f7f79", "#e8a33d", "#4a6fb5", "#8a4f9e", "#6b9a3c
 const WIDTHS := [0.006, 0.014, 0.034]
 const INKS := ["#2b2320", "#d9482b", "#e8a33d", "#f2d64b", "#5b9a3f", "#2f7fc0", "#8a4f9e", "#8b5a34", "#f0b79a", "#fbf6ea"]
 
-enum Phase { MENU, LOBBY, DRAW, VOTE, GUESS, RESULT }
+enum Phase { MENU, LOBBY, IDEA, IDEA_VOTE, DRAW, VOTE, GUESS, RESULT }
 
 # Hamıya açıq vəziyyət
 var phase := Phase.MENU
@@ -33,12 +40,20 @@ var players := {} # id -> {name, seat, score, peek, can_accuse, done, voted}
 var seats := 0
 var ends_at := 0
 var result := {}
+var settings := {draw_sec = 120, ideas = false}
 # Yalnız özümün
 var my_name := "Rəssam"
 var am_faker := false
 var my_prompt := ""
 var my_category := ""
 var my_peeks := 0
+var my_power := ""
+var power_used := false
+var clue := ""
+var ideas := [] # səsverməyə çıxan fikirlər, saxtakara göndərilmir
+var my_idea := -1
+var ideas_in := 0
+var _effects := {} # güc -> bitmə vaxtı
 var drawings := {} # açılmış şəkillər: id -> [{c, w, p}]
 var looks := {} # id -> Vector2(yaw, pitch)
 
@@ -49,6 +64,15 @@ var _category := ""
 var _peeks_left := 0
 var _peek_ends := 0
 var _last_peek := -CATCH_MS
+var _catch_ms := CATCH_MS
+var _peeking := 0 # kimə baxır; players[].peek yalnız görünən hissəsidir
+var _power := ""
+var _power_used := false
+var _armed := {} # aktiv edilmiş, amma hələ işini görməmiş güclər
+var _decoys := []
+var _decoy_ends := 0
+var _ideas := {} # id -> mətn
+var _pool := [] # təxmin üçün variantlar
 var _strokes := {}
 var _votes := {}
 var _options := []
@@ -215,8 +239,12 @@ func _on_peer_left(id: int) -> void:
 				if _votes[v] == id:
 					_votes.erase(v)
 					players[v].voted = false
-			if players.has(_faker) and players[_faker].peek == id:
-				players[_faker].peek = 0
+			if _peeking == id:
+				_stop_peek()
+			_decoys.erase(id)
+			for p in players.values():
+				if p.peek == id:
+					p.peek = 0
 			if id == _faker:
 				_finish("fled", gone)
 				return
@@ -230,7 +258,7 @@ func _on_peer_left(id: int) -> void:
 # ---------- Vəziyyətin yayılması ----------
 
 func _push() -> void:
-	_sync.rpc({phase = phase, players = players, seats = seats, result = result, left = maxi(0, ends_at - Time.get_ticks_msec())})
+	_sync.rpc({phase = phase, players = players, seats = seats, result = result, settings = settings, left = maxi(0, ends_at - Time.get_ticks_msec())})
 
 
 @rpc("authority", "call_local", "reliable")
@@ -239,6 +267,7 @@ func _sync(s: Dictionary) -> void:
 	players = s.players
 	seats = s.seats
 	result = s.result
+	settings = s.settings
 	if not multiplayer.is_server():
 		ends_at = Time.get_ticks_msec() + s.left
 	state_changed.emit()
@@ -259,6 +288,33 @@ func start_round() -> void:
 	if not is_host() or players.size() < MIN_PLAYERS or (phase != Phase.LOBBY and phase != Phase.RESULT):
 		return
 	_reseat()
+	_faker = players.keys().pick_random()
+	_prompt = ""
+	_category = ""
+	_strokes = {}
+	_votes = {}
+	_ideas = {}
+	result = {}
+	for id in players:
+		players[id].merge({peek = 0, can_accuse = true, done = false, voted = false}, true)
+	if not settings.ideas:
+		_random_prompt()
+		_begin_draw()
+		return
+	phase = Phase.IDEA
+	ends_at = Time.get_ticks_msec() + IDEA_SEC * 1000
+	for id in players:
+		_brief.rpc_id(id, id == _faker)
+	_push()
+
+
+func set_settings(draw_sec: int, use_ideas: bool) -> void:
+	if is_host() and draw_sec in DRAW_TIMES:
+		settings = {draw_sec = draw_sec, ideas = use_ideas}
+		_push()
+
+
+func _random_prompt() -> void:
 	_category = _prompts.keys().pick_random()
 	var fresh: Array = _prompts[_category].filter(func(p): return not _used.has(p))
 	if fresh.is_empty():
@@ -266,49 +322,146 @@ func start_round() -> void:
 		fresh = _prompts[_category]
 	_prompt = fresh.pick_random()
 	_used[_prompt] = true
-	_faker = players.keys().pick_random()
+	_pool = _prompts[_category]
+
+
+func _begin_draw() -> void:
 	_peeks_left = PEEKS
 	_last_peek = -CATCH_MS
-	_strokes = {}
-	_votes = {}
-	result = {}
+	_catch_ms = CATCH_MS
+	_peeking = 0
+	_decoys = []
+	_armed = {}
+	_power = Powers.roll()
+	while _category == IDEA_CATEGORY and _power == "six":
+		_power = Powers.roll() # oyunçuların öz fikirlərini göstərmək çox asan olardı
+	_power_used = false
 	for id in players:
 		_strokes[id] = []
-		players[id].merge({peek = 0, can_accuse = true, done = false, voted = false}, true)
 	phase = Phase.DRAW
-	ends_at = Time.get_ticks_msec() + DRAW_SEC * 1000
+	ends_at = Time.get_ticks_msec() + settings.draw_sec * 1000
 	_push()
 	for id in players:
-		_role.rpc_id(id, id == _faker, "" if id == _faker else _prompt, _category, PEEKS)
+		var f: bool = id == _faker
+		_role.rpc_id(id, f, "" if f else _prompt, _category, PEEKS, _power if f else "")
 
 
 @rpc("authority", "call_local", "reliable")
-func _role(faker: bool, prompt: String, category: String, peeks: int) -> void:
+func _role(faker: bool, prompt: String, category: String, peeks: int, power: String) -> void:
 	am_faker = faker
 	my_prompt = prompt
 	my_category = category
 	my_peeks = peeks
+	my_power = power
+	power_used = false
+	clue = ""
+	_effects = {}
 	drawings = {}
 	round_started.emit()
+
+
+# ---------- Oyunçuların fikirləri ----------
+# Kimin yazmadığı heç kimə göstərilmir, yoxsa saxtakar bilinər.
+
+@rpc("authority", "call_local", "reliable")
+func _brief(faker: bool) -> void:
+	am_faker = faker
+	my_prompt = ""
+	ideas = []
+	my_idea = -1
+	ideas_in = 0
+	ideas_changed.emit()
+
+
+static func clean_idea(text: String) -> String:
+	var words := text.replace("\n", " ").left(80).split(" ", false)
+	return " ".join(words) if words.size() >= IDEA_WORDS else ""
+
+
+@rpc("any_peer", "call_local", "reliable")
+func send_idea(text: String) -> void:
+	var id := _sender()
+	text = clean_idea(text)
+	if not multiplayer.is_server() or phase != Phase.IDEA or not players.has(id) or id == _faker or text == "":
+		return
+	_ideas[id] = text
+	for other in players:
+		if other != _faker:
+			_idea_count.rpc_id(other, _ideas.size())
+	_check_all_ready()
+
+
+@rpc("authority", "call_local", "reliable")
+func _idea_count(n: int) -> void:
+	ideas_in = n
+	ideas_changed.emit()
+
+
+@rpc("authority", "call_local", "reliable")
+func _show_ideas(texts: Array, mine: int) -> void:
+	ideas = texts
+	my_idea = mine
+	ideas_changed.emit()
+
+
+@rpc("any_peer", "call_local", "reliable")
+func vote_idea(index: int) -> void:
+	var id := _sender()
+	if not multiplayer.is_server() or phase != Phase.IDEA_VOTE or not players.has(id) or id == _faker:
+		return
+	if index < 0 or index >= _ideas.size() or _ideas.keys()[index] == id:
+		return
+	_votes[id] = index
+	_check_all_ready()
+
+
+func _pick_idea() -> void:
+	var texts := _ideas.values()
+	var score := texts.map(func(_t): return 0)
+	for i in _votes.values():
+		score[i] += 1
+	var best := range(texts.size()).filter(func(i): return score[i] == score.max())
+	_random_prompt()
+	if texts:
+		_pool = texts + _prompts[_category].filter(func(p): return p != _prompt).slice(0, 5)
+		_prompt = texts[best.pick_random()]
+		_category = IDEA_CATEGORY
+	_votes = {}
+	_begin_draw()
 
 
 func _process(_dt: float) -> void:
 	if phase == Phase.MENU or not multiplayer.is_server():
 		return
 	var now := Time.get_ticks_msec()
-	if phase == Phase.DRAW and players[_faker].peek != 0 and now >= _peek_ends:
-		players[_faker].peek = 0
-		_last_peek = now
+	if phase == Phase.DRAW and _peeking and now >= _peek_ends:
+		_stop_peek()
 		_push()
-	if phase in [Phase.DRAW, Phase.VOTE, Phase.GUESS] and now >= ends_at:
+	if phase == Phase.DRAW and _decoys and now >= _decoy_ends:
+		_stop_decoys()
+		_push()
+	if phase in [Phase.IDEA, Phase.IDEA_VOTE, Phase.DRAW, Phase.VOTE, Phase.GUESS] and now >= ends_at:
 		_advance()
 
 
 func _advance() -> void:
 	match phase:
+		Phase.IDEA:
+			if _ideas.size() < 2:
+				_pick_idea()
+				return
+			phase = Phase.IDEA_VOTE
+			ends_at = Time.get_ticks_msec() + IDEA_VOTE_SEC * 1000
+			for id in players:
+				if id != _faker:
+					_show_ideas.rpc_id(id, _ideas.values(), _ideas.keys().find(id))
+			_push()
+		Phase.IDEA_VOTE:
+			_pick_idea()
 		Phase.DRAW:
+			_stop_peek()
+			_stop_decoys()
 			phase = Phase.VOTE
-			players[_faker].peek = 0
 			ends_at = Time.get_ticks_msec() + VOTE_SEC * 1000
 			_reveal.rpc(_strokes)
 			_push()
@@ -316,10 +469,7 @@ func _advance() -> void:
 			if _top_voted() == _faker:
 				phase = Phase.GUESS
 				ends_at = Time.get_ticks_msec() + GUESS_SEC * 1000
-				var others: Array = _prompts[_category].filter(func(p): return p != _prompt)
-				others.shuffle()
-				_options = others.slice(0, 5) + [_prompt]
-				_options.shuffle()
+				_options = _choices(6)
 				_push()
 				_ask_guess.rpc_id(_faker, _options)
 			else:
@@ -328,11 +478,23 @@ func _advance() -> void:
 			_finish("voted")
 
 
+func _choices(n: int) -> Array:
+	var out := _pool.filter(func(p): return p != _prompt)
+	out.shuffle()
+	out = out.slice(0, n - 1) + [_prompt]
+	out.shuffle()
+	return out
+
+
 # Ən çox səs alan tək oyunçu, bərabərlikdə 0.
 func _top_voted() -> int:
 	var count := {}
 	for t in _votes.values():
 		count[t] = count.get(t, 0) + 1
+	if _armed.has("thief") and count.has(_faker):
+		count[_faker] -= 2
+		if count[_faker] <= 0:
+			count.erase(_faker)
 	var best := 0
 	var tie := false
 	for t in count:
@@ -349,12 +511,14 @@ func _finish(reason: String, who := "") -> void:
 	if phase == Phase.DRAW:
 		_reveal.rpc(_strokes)
 	var faker_wins := reason in ["guessed", "escaped"]
-	if reason != "few":
+	if reason != "few" and _prompt != "":
 		for id in players:
 			if id == _faker:
 				players[id].score += 3 if faker_wins else 0
 			elif not faker_wins:
 				players[id].score += 1
+	_peeking = 0
+	_decoys = []
 	for id in players:
 		players[id].peek = 0
 	result = {
@@ -376,7 +540,7 @@ func _reveal(all: Dictionary) -> void:
 @rpc("any_peer", "call_local", "reliable")
 func draw_op(op: String, color: int, width: int, points: PackedVector2Array) -> void:
 	var id := _sender()
-	if not multiplayer.is_server() or phase != Phase.DRAW or not _strokes.has(id):
+	if not multiplayer.is_server() or phase != Phase.DRAW or not _strokes.has(id) or players[id].done:
 		return
 	apply_op(_strokes[id], op, color, width, points)
 
@@ -411,19 +575,153 @@ func request_peek(target: int) -> void:
 	var id := _sender()
 	if not multiplayer.is_server() or phase != Phase.DRAW or id != _faker or _peeks_left <= 0:
 		return
-	if target == id or not players.has(target) or players[id].peek != 0:
+	if target == id or not players.has(target) or _peeking or players[id].done or players[target].done:
 		return
-	_peeks_left -= 1
-	_peek_ends = Time.get_ticks_msec() + PEEK_MS
-	players[id].peek = target
+	_start_peek(target)
+
+
+func _start_peek(target: int) -> void:
+	if not _armed.has("endless"):
+		_peeks_left -= 1
+	var ms := peek_ms(players.size()) + (2000 if _armed.erase("long") else 0)
+	_catch_ms = 1000 if _armed.erase("slip") else CATCH_MS
+	_peek_ends = Time.get_ticks_msec() + ms
+	_peeking = target
+	if _armed.erase("chaos"): # hamı birlikdə əyilir və birlikdə düzəlir, həqiqətən baxan yalnız saxtakardır
+		ms = maxi(ms, 3000)
+		_peek_ends = Time.get_ticks_msec() + ms
+		_stop_decoys()
+		_lean(players.keys().filter(func(p): return p != _faker and not players[p].done), _peek_ends)
+	if not _armed.erase("ghost"):
+		players[_faker].peek = target
 	_push()
-	_peek.rpc_id(id, target, _strokes[target], _peeks_left)
+	_peek.rpc_id(_faker, target, _strokes[target], _peeks_left, ms, _armed.erase("photo"))
+
+
+# Masada adam çox olduqca baxış qısalır.
+static func peek_ms(count: int) -> int:
+	return 3000 if count <= 3 else 2000 if count <= 6 else 1000
 
 
 @rpc("authority", "call_local", "reliable")
-func _peek(target: int, strokes: Array, peeks: int) -> void:
+func _peek(target: int, strokes: Array, peeks: int, ms: int, keep: bool) -> void:
 	my_peeks = peeks
-	peek_received.emit(target, strokes)
+	peek_received.emit(target, strokes, ms, keep)
+
+
+func _stop_peek() -> void:
+	if not _peeking:
+		return
+	_peeking = 0
+	if players.has(_faker):
+		if players[_faker].peek:
+			players[_faker].peek = 0
+			_last_peek = Time.get_ticks_msec()
+		_peek_stop.rpc_id(_faker)
+
+
+@rpc("authority", "call_local", "reliable")
+func _peek_stop() -> void:
+	peek_stopped.emit()
+
+
+func _lean(who: Array, until: int) -> void:
+	_decoys = who
+	_decoy_ends = until
+	for id in who:
+		players[id].peek = players.keys().filter(func(o): return o != id and not players[o].done).pick_random()
+
+
+func _stop_decoys() -> void:
+	for id in _decoys:
+		if players.has(id):
+			players[id].peek = 0
+	_decoys = []
+
+
+# ---------- Güclər ----------
+
+@rpc("any_peer", "call_local", "reliable")
+func use_power() -> void:
+	if not multiplayer.is_server() or phase != Phase.DRAW or _sender() != _faker or _power_used or players[_faker].done:
+		return
+	var why := _activate(_power)
+	if why:
+		_say.rpc_id(_faker, why)
+		return
+	_power_used = true
+	var text := Powers.clue(_power, _prompt)
+	if _power in ["three", "six"]:
+		text = "Bunlardan biri: " + " / ".join(_choices(3 if _power == "three" else 6))
+	_power_done.rpc_id(_faker, text, _peeks_left)
+	_push()
+
+
+# Güc indi işləyə bilmirsə səbəbini qaytarır, güc xərclənmir.
+func _activate(power: String) -> String:
+	var now := Time.get_ticks_msec()
+	match power:
+		"extra":
+			_peeks_left += 1
+		"refill":
+			_peeks_left += 3
+		"endless":
+			_peeks_left = maxi(_peeks_left, 1)
+			_armed[power] = true
+		"shield", "thief":
+			_armed[power] = true
+		"long", "slip", "ghost", "photo", "chaos":
+			if _peeks_left <= 0:
+				return "Baxış haqqın qalmayıb, bu güc işləməz."
+			_armed[power] = true
+		"more_time":
+			ends_at += 20000
+		"less_time":
+			if ends_at - now < 30000:
+				return "Vaxt onsuz da azdır."
+			ends_at -= 20000
+		"decoy":
+			var who := players.keys().filter(func(id): return id != _faker and not players[id].done)
+			if who.is_empty():
+				return "İndi boylandırmağa adam yoxdur."
+			_lean([who.pick_random()], now + 3000)
+		"bird":
+			var open := {}
+			for id in players:
+				if id != _faker and not players[id].done:
+					open[id] = _strokes[id]
+			if open.is_empty():
+				return "Açıq kağız qalmayıb."
+			_papers.rpc_id(_faker, open, 3000)
+		_:
+			if Powers.EFFECTS.has(power):
+				_effect.rpc(power)
+	return ""
+
+
+@rpc("authority", "call_local", "reliable")
+func _power_done(text: String, peeks: int) -> void:
+	power_used = true
+	clue = text
+	my_peeks = peeks
+	state_changed.emit()
+
+
+@rpc("authority", "call_local", "reliable")
+func _papers(all: Dictionary, ms: int) -> void:
+	papers_received.emit(all, ms)
+
+
+@rpc("authority", "call_local", "reliable")
+func _effect(power: String) -> void:
+	_effects[power] = Time.get_ticks_msec() + Powers.EFFECTS[power][0]
+	if not am_faker:
+		notice.emit(Powers.EFFECTS[power][1])
+
+
+# Bu təsir hazırda məni vururmu? Saxtakara təsir etmir.
+func hit(power: String) -> bool:
+	return not am_faker and Time.get_ticks_msec() < _effects.get(power, 0)
 
 
 @rpc("any_peer", "call_local", "reliable")
@@ -431,25 +729,40 @@ func request_accuse(target: int) -> void:
 	var id := _sender()
 	if not multiplayer.is_server() or phase != Phase.DRAW or not players.has(id) or not players.has(target):
 		return
-	if id == _faker or id == target or not players[id].can_accuse:
+	if id == _faker or id == target or not players[id].can_accuse or players[id].done or Time.get_ticks_msec() < _effects.get("lock", 0):
 		return
 	players[id].can_accuse = false
-	var fresh: bool = players[_faker].peek != 0 or Time.get_ticks_msec() - _last_peek < CATCH_MS
+	var fresh: bool = players[_faker].peek != 0 or Time.get_ticks_msec() - _last_peek < _catch_ms
 	if target == _faker and fresh:
+		if _armed.erase("shield"):
+			_say.rpc_id(_faker, "Qalxan səni qorudu! %s səni tutmuşdu." % players[id].name)
+			_push()
+			return
 		players[id].score += 1
 		_finish("caught", players[id].name)
 		return
 	players[id].score -= 1
-	_say.rpc("%s sübutsuz yerə %s adlı oyunçunu ittiham etdi (−1 xal)." % [players[id].name, players[target].name])
+	_say.rpc_id(_faker, "%s səhvən %s adlı oyunçunu ittiham etdi (−1 xal)." % [players[id].name, players[target].name])
 	_push()
 
 
+# Geri qaytarmaq olmur: gözü bağlanır, kağızı qucağına alır.
 @rpc("any_peer", "call_local", "reliable")
-func set_done(done: bool) -> void:
+func finish_drawing() -> void:
 	var id := _sender()
-	if not multiplayer.is_server() or phase != Phase.DRAW or not players.has(id):
+	if not multiplayer.is_server() or phase != Phase.DRAW or not players.has(id) or players[id].done:
 		return
-	players[id].done = done
+	players[id].done = true
+	if id == _faker or id == _peeking:
+		_stop_peek()
+		if _decoys.size() > 1:
+			_stop_decoys() # çaşqınlıqda saxtakar tək düzəlib seçilməsin
+	if id in _decoys:
+		players[id].peek = 0
+		_decoys.erase(id)
+	for d in _decoys:
+		if players[d].peek == id:
+			players[d].peek = 0
 	_check_all_ready()
 	_push()
 
@@ -466,6 +779,11 @@ func vote(target: int) -> void:
 
 
 func _check_all_ready() -> void:
+	if phase in [Phase.IDEA, Phase.IDEA_VOTE]:
+		var in_: Dictionary = _ideas if phase == Phase.IDEA else _votes
+		if players.keys().all(func(id): return id == _faker or in_.has(id)):
+			_advance()
+		return
 	var key := "done" if phase == Phase.DRAW else "voted"
 	if phase in [Phase.DRAW, Phase.VOTE] and players.values().all(func(p): return p[key]):
 		_advance()

@@ -287,6 +287,7 @@ transform = Transform3D(1, 0, 0, 0, 0, 1, 0, -1, 0, 0, 0, 0)
 light_color = Color(1, 0.86, 0.66, 1)
 light_energy = 4.0
 shadow_enabled = true
+shadow_opacity = 0.4
 spot_range = 6.0
 spot_angle = 62.0
 
